@@ -12,6 +12,9 @@ import { createBridgeRouter, dispatchAndWait } from '../src/result-relay.mjs';
 import { encodeFrame, CodexAdapter } from '../src/codex.mjs';
 import { keyFileFor, socketUri } from '../src/claude.mjs';
 
+// Never discover or probe a real running Codex app from tests.
+process.env.CC_BRIDGE_CODEX_PIPE_PREFIX = 'cc-bridge-test-none-' + Date.now() + '-';
+
 const owner = 'authorized-owner';
 const hostId = 'remote-control:mac-host';
 const config = { codexOwnerThreadId:owner, codexTargetThreadId:'mac-target', codexTargetHostId:hostId,

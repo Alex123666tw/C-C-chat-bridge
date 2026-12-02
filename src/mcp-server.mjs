@@ -10,6 +10,7 @@ import { dispatchAndWait } from './result-relay.mjs';
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 // Seeing tools is not authorization for arbitrary mutations. Only explicitly requested chat sends are exposed.
 const READ_ONLY = new Set(['list_threads', 'list_archived_threads', 'read_thread', 'wait_threads']);
+const OFFLINE_CODEX_TOOLS = [...READ_ONLY, 'send_message_to_thread'];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const string = { type: 'string', minLength: 1 };
 const integer = { type: 'integer', minimum: 1 };
@@ -71,7 +72,9 @@ export async function loadMcpConfig(argv, env = process.env) {
     pollMs: Number(options['poll-ms'] ?? stored.resultPollMs ?? 2000),
   };
   validate(config.ownerThreadId, string, 'owner-thread');
-  validate(config.pipePath, string, 'pipe');
+  // The pipe changes on every Codex launch; when omitted or stale it is found at call time.
+  if (config.pipePath === '') config.pipePath = undefined;
+  if (config.pipePath !== undefined) validate(config.pipePath, string, 'pipe');
   for (const key of ['targetThreadId', 'targetHostId']) if (config[key] !== undefined) validate(config[key], string, key);
   for (const key of ['timeoutMs', 'resultTimeoutMs', 'pollMs']) validate(config[key], integer, key);
   for (const key of ['timeoutMs', 'pollMs']) validate(config[key], { ...integer, maximum: 2147483647 }, key);
@@ -87,18 +90,25 @@ export async function serveMcp(config, { input = process.stdin, output = process
   const active = new Map();
   const pending = new Set();
   const send = value => output.write(JSON.stringify(value) + '\n');
+  let listedFallback = false;
   const nativeCatalog = () => {
-    catalog ??= codex.listTools().catch(error => {
-      catalog = undefined;
-      if (['PIPE_ERROR', 'PIPE_CLOSED', 'TIMEOUT'].includes(error.code)) {
-        throw new RpcError(-32603, 'Cannot connect to Codex. Update the current Codex pipe in your bridge configuration, then reconnect c-c-chat-bridge.');
-      }
-      throw error;
-    });
+    catalog ??= codex.listTools().then(result => {
+      // Clients that listed the offline placeholders switch to the native schemas.
+      if (listedFallback && phase === 'ready') { listedFallback = false; send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }); }
+      return result;
+    }, error => { catalog = undefined; throw error; });
     return catalog;
   };
   async function tools() {
-    const native = (await nativeCatalog()).tools;
+    let native;
+    try { native = (await nativeCatalog()).tools; }
+    catch (error) {
+      // Codex being closed must not hide the Claude and agy tools. Codex tools stay listed and
+      // report the reason when called; native schemas still validate once Codex is reachable.
+      native = OFFLINE_CODEX_TOOLS.map(name => ({ name, inputSchema: { type: 'object' },
+        description: 'Codex is unavailable right now (' + (error.code ?? 'error') + ': ' + error.message + '). Calling this tool looks for the current Codex app again.' }));
+      listedFallback = true;
+    }
     const exposed = native.filter(tool => READ_ONLY.has(tool.name) || tool.name === 'send_message_to_thread')
       .map(tool => ({
         name: 'codex_' + tool.name,
@@ -197,7 +207,7 @@ export async function serveMcp(config, { input = process.stdin, output = process
             typeof message.params.clientInfo.version !== 'string') throw new RpcError(-32602, 'Invalid initialize parameters');
         phase = 'initializing';
         value = { protocolVersion: VERSIONS.includes(message.params.protocolVersion) ? message.params.protocolVersion : VERSIONS[0],
-          capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'c-c-chat-bridge', version: '0.3.0' },
+          capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'c-c-chat-bridge', version: '0.3.1' },
           instructions: 'Local owner-scoped tools. External MCP messages are attributed and sends require user authorization. Native chat visibility and host limitations apply.' };
       } else if (message.method === 'ping') value = {};
       else {
@@ -243,5 +253,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       providers: [createClaudeChatProvider(), createAgyChatProvider()],
     });
   }
-  catch { process.stderr.write('MCP_STARTUP_FAILED: check explicit owner, native pipe, and config options.\n'); process.exitCode = 1; }
+  catch { process.stderr.write('MCP_STARTUP_FAILED: check explicit owner and config options.\n'); process.exitCode = 1; }
 }

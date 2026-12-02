@@ -1,6 +1,6 @@
 {
   "name": "c-c-chat-bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local MCP bridge for native Codex, Claude Code, and Antigravity CLI cross-chat messaging",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/Alex123666tw/c-c-chat-bridge.git" },

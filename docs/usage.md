@@ -25,28 +25,29 @@ node src/cli.mjs --help
 
 ## 取得 Codex 來源與管道
 
-在**實際授權橋接的 Codex 聊天**中，請該聊天執行以下 PowerShell，取得它當次的環境值：
+在**實際授權橋接的 Codex 聊天**中，請該聊天執行以下 PowerShell，取得來源聊天 ID：
 
 ```powershell
-[pscustomobject]@{
-  OwnerThreadId = $env:CODEX_THREAD_ID
-  PipePath = $env:CODEX_APP_TOOLS_PIPE_PATH
-}
+$env:CODEX_THREAD_ID
 ```
 
-`OwnerThreadId` 是來源聊天，不是準備傳訊的目的聊天。橋接會以它作為原生工具呼叫的 owner；可見聊天與跨主機能力沿用該 owner 的原生範圍。`PipePath` 必須逐字使用當次值。
+這是來源聊天，不是準備傳訊的目的聊天。橋接會以它作為原生工具呼叫的 owner；可見聊天與跨主機能力沿用該 owner 的原生範圍。值為空時，回到授權的 Codex Desktop 聊天確認；不要猜 owner 或用任意 session ID 代替。`CODEX_OWNER_THREAD_ID` 是本工具 MCP 可選的設定來源，不會自動從 `CODEX_THREAD_ID` 推定。
 
-若任一值為空，回到授權的 Codex Desktop 聊天確認環境；不要猜 owner、掃描其他管道或用任意 session ID 代替。一般外部終端不一定有這兩個環境變數。`CODEX_OWNER_THREAD_ID` 是本工具 MCP 可選的設定來源，不會自動從 `CODEX_THREAD_ID` 推定。
+Codex 管道不用填。Codex Desktop 每次啟動都會建立新的 `codex-app-tools-<隨機 ID>` 內部管道，並只用環境變數 `CODEX_APP_TOOLS_PIPE_PATH` 交給自己啟動的 MCP。橋接的取得順序：
 
-Codex App 重啟後，重新取得有效管道並更新設定，再重新連接 MCP。範例中的 owner、pipe 與本機路徑都是占位值，請只保存在自己的設定中。
+1. `--pipe`、`codexPipePath` 或 `CODEX_APP_TOOLS_PIPE_PATH` 有值就先用。由 Codex 啟動時，這就是 Codex 交下來的當次管道。
+2. 沒有值或連不上（例如電腦重開、Codex 重啟）時，在 Windows 列出 `codex-app-tools-*` 管道，以唯讀 `tools/list` 確認它提供跨聊天工具後才使用。不碰其他名稱的管道。
+3. 有多個 Codex 同時執行時不自行選擇，回報 `CODEX_AMBIGUOUS`，請用 `--pipe` 指定；找不到時回報 `CODEX_UNAVAILABLE`。
+
+只有「連線本身失敗、請求確定沒送出」才會換管道重試一次；已連上後的失敗不重試，避免重送。範例中的 owner 與本機路徑都是占位值，請只保存在自己的設定中。
 
 ## 先確認可讀取
 
-把以下占位值換成剛取得的來源與管道：
+先開著 Codex Desktop，再把以下占位值換成剛取得的來源：
 
 ```powershell
-node src/cli.mjs codex tools --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR_CURRENT_CODEX_PIPE_PATH"
-node src/cli.mjs codex threads --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR_CURRENT_CODEX_PIPE_PATH" --limit 10
+node src/cli.mjs codex tools --owner-thread "YOUR_CODEX_OWNER_THREAD_ID"
+node src/cli.mjs codex threads --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --limit 10
 node src/cli.mjs claude sessions
 ```
 
@@ -55,14 +56,14 @@ node src/cli.mjs claude sessions
 先用列表確認目的聊天的 ID、名稱與 host；不要從標題猜 ID。遠端 Codex 必須使用列表回傳的 `hostId`。從 CLI 讀取選定的 Codex 聊天：
 
 ```powershell
-node src/cli.mjs codex read --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR_CURRENT_CODEX_PIPE_PATH" --target-thread "YOUR_TARGET_THREAD_ID" --host-id "YOUR_LISTED_HOST_ID" --limit 3
+node src/cli.mjs codex read --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --target-thread "YOUR_TARGET_THREAD_ID" --host-id "YOUR_LISTED_HOST_ID" --limit 3
 ```
 
 本機目的可省略 `--host-id`，沿用原生預設。讀取失敗時先修正接線，不先用傳訊測試連線。
 
 ## 接入 MCP
 
-各客戶端自行啟動一個 stdio MCP server 程序，並可沿用同一組已授權的 Codex owner 與當次 pipe。Claude 回信會進入發訊程序的 inbox，請保持該連線。
+各客戶端自行啟動一個 stdio MCP server 程序，並可沿用同一組已授權的 Codex owner；Codex 管道每次呼叫時自行取得。Codex 沒開時 Claude 與 agy 工具照常可用，Codex 工具回報 `CODEX_UNAVAILABLE`；Codex 開啟後不用重新連接，橋接會發出 `notifications/tools/list_changed` 讓客戶端換回原生 schema。Claude 回信會進入發訊程序的 inbox，請保持該連線。
 
 ### Codex 設定
 
@@ -71,7 +72,7 @@ node src/cli.mjs codex read --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "
 ```toml
 [mcp_servers.c-c-chat-bridge]
 command = "node"
-args = ["C:/tools/c-c-chat-bridge/src/mcp-server.mjs", "--owner-thread", "YOUR_CODEX_OWNER_THREAD_ID", "--pipe", "YOUR_CURRENT_CODEX_PIPE_PATH"]
+args = ["C:/tools/c-c-chat-bridge/src/mcp-server.mjs", "--owner-thread", "YOUR_CODEX_OWNER_THREAD_ID"]
 tool_timeout_sec = 660
 ```
 
@@ -90,8 +91,7 @@ tool_timeout_sec = 660
       "command": "node",
       "args": [
         "C:/tools/c-c-chat-bridge/src/mcp-server.mjs",
-        "--owner-thread", "YOUR_CODEX_OWNER_THREAD_ID",
-        "--pipe", "YOUR_CURRENT_CODEX_PIPE_PATH"
+        "--owner-thread", "YOUR_CODEX_OWNER_THREAD_ID"
       ],
       "timeout": 660000
     }
@@ -107,7 +107,7 @@ tool_timeout_sec = 660
 
 ### Antigravity CLI 設定
 
-先取得[授權的 Codex 來源與當次管道](#取得-codex-來源與管道)，把 `codexOwnerThreadId` 和 `codexPipePath` 寫入本機 `runtime/agy-mcp.json`，格式見 [MCP 啟動設定](#mcp-啟動設定)。只需填這兩個欄位。更新管道時，改這份檔案並重載 agy MCP。
+先取得[授權的 Codex 來源](#取得-codex-來源與管道)，把 `codexOwnerThreadId` 寫入本機 `runtime/agy-mcp.json`，格式見 [MCP 啟動設定](#mcp-啟動設定)。只需填這個欄位；Codex 管道由橋接自行取得。
 
 將下面的三個絕對路徑改成本機實際路徑，再用 agy 註冊橋接器。
 
@@ -123,7 +123,7 @@ agy mcp list
 ### 只啟動 server 不會開聊天
 
 ```powershell
-node src/mcp-server.mjs --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR_CURRENT_CODEX_PIPE_PATH"
+node src/mcp-server.mjs --owner-thread "YOUR_CODEX_OWNER_THREAD_ID"
 ```
 
 此命令等待客戶端的 MCP JSON-RPC 輸入。正常使用由客戶端管理 stdin/stdout；stdout 留給協定，不是互動式聊天視窗。啟動參數錯誤時 stderr 輸出 `MCP_STARTUP_FAILED`。
@@ -195,7 +195,7 @@ node src/mcp-server.mjs --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR
 | 選項 | JSON config 欄位 | 環境 fallback／預設 | 用途 |
 |---|---|---|---|
 | `--owner-thread` | `codexOwnerThreadId` | `CODEX_OWNER_THREAD_ID`；必填 | 原生工具來源 owner |
-| `--pipe` | `codexPipePath` | `CODEX_APP_TOOLS_PIPE_PATH`；必填 | 當次 Codex 原生管道 |
+| `--pipe` | `codexPipePath` | `CODEX_APP_TOOLS_PIPE_PATH`；選填，連不上時自行找執行中的 Codex | 指定 Codex 原生管道（多個 Codex 時用） |
 | `--config` | — | 無 | 讀取 JSON object 設定檔 |
 | `--timeout-ms` | `timeoutMs` | `30000` | 每次 Codex 原生 RPC 的逾時 |
 | `--target-thread` | `codexTargetThreadId` | 無 | Codex request 的預設目的 |
@@ -205,14 +205,13 @@ node src/mcp-server.mjs --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR
 
 優先序為**啟動參數 → JSON config → 表中指定的環境變數 → 預設值**。只有 owner 與 pipe 有環境 fallback。`codex_request` 的 `threadId`、`hostId`、`timeoutMs`、`pollMs` arguments 優先於其對應 server 預設；其餘原生 Codex 工具仍以原生 schema 的必填欄位為準。
 
-ID、pipe 及設定的 host 必須是非空字串。三個時間值都須為正整數；`timeoutMs` 與 `pollMs` 上限為 `2147483647`。設定檔路徑相對於啟動 server 的工作目錄，建議使用絕對路徑。
+ID、有指定的 pipe 及設定的 host 必須是非空字串。三個時間值都須為正整數；`timeoutMs` 與 `pollMs` 上限為 `2147483647`。設定檔路徑相對於啟動 server 的工作目錄，建議使用絕對路徑。
 
 本機 JSON 範例，可存於 gitignored 的 `runtime/config.json`：
 
 ```json
 {
   "codexOwnerThreadId": "YOUR_CODEX_OWNER_THREAD_ID",
-  "codexPipePath": "YOUR_CURRENT_CODEX_PIPE_PATH",
   "codexTargetThreadId": "YOUR_TARGET_THREAD_ID",
   "codexTargetHostId": "YOUR_LISTED_HOST_ID",
   "timeoutMs": 30000,
@@ -236,18 +235,18 @@ CLI 輸出 JSON。訊息從 `--message-file` 指定的 UTF-8 檔案讀取，省�
 | `codex read` | `--target-thread` 必填；`--limit` 為 1–10 回合，可用回傳的 `--cursor` 讀更舊回合 |
 | `codex send` | `--target-thread` 必填；回傳 `accepted`，不等待結果 |
 
-這四個命令使用 `--owner-thread`，`--pipe` 可由 `CODEX_APP_TOOLS_PIPE_PATH` 補入。另可指定 `--timeout-ms`；read/send 使用 `--host-id`。只有取得實際 caller turn metadata 時才提供 `--turn-id`，不要自行編造。
+這四個命令使用 `--owner-thread`；`--pipe` 選填，取得方式同上。另可指定 `--timeout-ms`；read/send 使用 `--host-id`。只有取得實際 caller turn metadata 時才提供 `--turn-id`，不要自行編造。
 
 ```powershell
-node src/cli.mjs codex send --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --pipe "YOUR_CURRENT_CODEX_PIPE_PATH" --target-thread "YOUR_TARGET_THREAD_ID" --message-file "runtime/request.txt"
+node src/cli.mjs codex send --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --target-thread "YOUR_TARGET_THREAD_ID" --message-file "runtime/request.txt"
 ```
 
 ### 綁定與單次等待
 
-`bridge bind` 把接線寫入 JSON，不會替客戶端安裝 MCP，也不會發送訊息。owner、target 與 pipe 必填；只有要啟動 callback 路由時才必須提供 Claude session：
+`bridge bind` 把接線寫入 JSON，不會替客戶端安裝 MCP，也不會發送訊息。owner 與 target 必填，pipe 選填；只有要啟動 callback 路由時才必須提供 Claude session：
 
 ```powershell
-node src/cli.mjs bridge bind --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --target-thread "YOUR_TARGET_THREAD_ID" --pipe "YOUR_CURRENT_CODEX_PIPE_PATH" --session-id "YOUR_LIVE_CLAUDE_SESSION_UUID" --config "runtime/config.json"
+node src/cli.mjs bridge bind --owner-thread "YOUR_CODEX_OWNER_THREAD_ID" --target-thread "YOUR_TARGET_THREAD_ID" --session-id "YOUR_LIVE_CLAUDE_SESSION_UUID" --config "runtime/config.json"
 node src/cli.mjs bridge request --config "runtime/config.json" --message-file "runtime/request.txt"
 ```
 
@@ -278,7 +277,7 @@ node src/cli.mjs bridge send --state "runtime/state.json" --message-file "runtim
 |---|---|---|
 | `codexOwnerThreadId` | `--owner-thread` | 必填來源 owner |
 | `codexTargetThreadId` | `--target-thread` | 必填 Codex 目的 |
-| `codexPipePath` | `--pipe` | 缺省取 `CODEX_APP_TOOLS_PIPE_PATH`；仍須有效 |
+| `codexPipePath` | `--pipe` | 選填；缺省取 `CODEX_APP_TOOLS_PIPE_PATH`，連不上時自行找執行中的 Codex |
 | `codexTargetHostId` | `--target-host-id` | 省略沿用原生 host |
 | `claudeSessionId` | `--session-id` | `serve` 必填；精確 session UUID |
 | `claudeRegistryDir` | `--registry-dir` | 預設 `%USERPROFILE%\.claude\sessions` |
@@ -313,9 +312,11 @@ node src/cli.mjs agy request --session-id "YOUR_LISTED_AGY_SESSION_ID" --cwd "C:
 
 | 現象 | 檢查方式 |
 |---|---|
-| MCP 啟動失敗 | 核對 Node 路徑、絕對入口、owner、當次 pipe 及八個有效啟動選項；本工具不安裝客戶端設定 |
-| 已連線但工具數為 0／tool catalog unavailable | stdio 啟動成功仍可能接不到 Codex。用唯讀命令確認當次 pipe；Codex 重啟後更新 `--pipe` 或本機設定的 `codexPipePath`，再重新連接 MCP。客戶端註冊名稱與 server 名稱均為 `c-c-chat-bridge` |
-| `PIPE_ERROR`／`PIPE_CLOSED` | Codex App 是否仍執行、是否重啟、pipe 是否仍為當次值；重新做唯讀確認 |
+| MCP 啟動失敗 | 核對 Node 路徑、絕對入口、owner 及八個有效啟動選項；本工具不安裝客戶端設定 |
+| `CODEX_UNAVAILABLE` | Codex Desktop 沒開，或執行中的 Codex 沒有提供跨聊天工具。開啟 Codex 後直接再呼叫，不用改設定或重連 |
+| `CODEX_AMBIGUOUS` | 同時有多個 Codex 執行；用 `--pipe` 指定要用的那個 |
+| 已連線但工具數為 0／tool catalog unavailable | 0.3.0 及更早版本在 Codex 重啟後會這樣；更新後重新連接一次。客戶端註冊名稱與 server 名稱均為 `c-c-chat-bridge` |
+| `PIPE_ERROR`／`PIPE_CLOSED` | 已連上後 Codex 中途關閉；結果可能未知，先讀目的聊天確認，再決定是否重送 |
 | Claude `not_available` | 目的是否仍 live、是否只有一筆精確 session；歷史存在不代表可發送 |
 | `AUTH_KEY_UNAVAILABLE` | 原生 Claude 程序／registry 是否有效且可讀；不要公開 key，也不要為測試改帳戶權限 |
 | inbox `pending` | 目的是否用原生 SendMessage 回 `from`；是否還在同一 MCP 程序；查 `nextOffset`／`retainedFrom` |

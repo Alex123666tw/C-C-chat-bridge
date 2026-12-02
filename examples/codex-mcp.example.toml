@@ -1,8 +1,8 @@
 # Merge into your own Codex config.toml and replace every placeholder.
-# Obtain the owner and current native pipe from the authorized Codex Desktop chat.
+# Obtain the owner from the authorized Codex Desktop chat. The current Codex pipe is found automatically.
 # Keep personal connection values private. The bridge does not install client configuration.
 [mcp_servers.c-c-chat-bridge]
 command = "node"
-args = ["C:/tools/c-c-chat-bridge/src/mcp-server.mjs", "--owner-thread", "YOUR_CODEX_OWNER_THREAD_ID", "--pipe", "YOUR_CURRENT_CODEX_PIPE_PATH"]
+args = ["C:/tools/c-c-chat-bridge/src/mcp-server.mjs", "--owner-thread", "YOUR_CODEX_OWNER_THREAD_ID"]
 # Client timeout in seconds; allow time for the bridge's default 600-second result wait.
 tool_timeout_sec = 660
