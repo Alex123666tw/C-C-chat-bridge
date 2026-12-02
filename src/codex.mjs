@@ -1,7 +1,14 @@
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+// Codex Desktop creates this pipe with a fresh UUID on every launch and hands it to its own
+// codex_app MCP only through CODEX_APP_TOOLS_PIPE_PATH. External clients find it the same way the
+// app names it. The prefix override exists only so tests never probe a real Codex app.
+export const CODEX_PIPE_PREFIX = 'codex-app-tools-';
+const PIPE_DIRECTORY = '\\\\.\\pipe\\';
+const PROBE_TIMEOUT_MS = 3000;
 
 export class CodexTransportError extends Error {
   constructor(message, { code = 'CODEX_TRANSPORT_ERROR', delivery = 'not_sent', cause } = {}) {
@@ -121,21 +128,91 @@ export class NativePipeClient {
   }
 }
 
+function validCatalog(result) {
+  return Array.isArray(result?.tools) && !result.tools.some(tool =>
+    typeof tool?.name !== 'string' || !tool.name.trim() ||
+    typeof tool?.namespace !== 'string' || !tool.namespace.trim()
+  ) && new Set(result.tools.map(tool => tool.name)).size === result.tools.length;
+}
+
+// tools/list is read-only. A pipe counts only when it serves the cross-chat tools.
+async function probePipe(pipePath, timeoutMs = PROBE_TIMEOUT_MS) {
+  const client = new NativePipeClient(pipePath, { timeoutMs });
+  try {
+    const result = await client.request('tools/list', { threadStartKind: 'all' });
+    return validCatalog(result) && result.tools.some(tool => tool.name === 'read_thread');
+  } catch { return false; } finally { client.close(); }
+}
+
+export async function findCodexPipes({ prefix = process.env.CC_BRIDGE_CODEX_PIPE_PREFIX || CODEX_PIPE_PREFIX, timeoutMs } = {}) {
+  if (process.platform !== 'win32') return [];
+  let names;
+  try { names = await readdir(PIPE_DIRECTORY); } catch { return []; }
+  const candidates = names.filter(name => name.startsWith(prefix) && !name.includes('\\')).map(name => PIPE_DIRECTORY + name);
+  const usable = await Promise.all(candidates.map(async pipePath => (await probePipe(pipePath, timeoutMs)) ? pipePath : null));
+  return usable.filter(Boolean);
+}
+
 export class CodexAdapter {
-  constructor({ pipePath, ownerThreadId, turnId, timeoutMs = 30000 } = {}) {
+  constructor({ pipePath, ownerThreadId, turnId, timeoutMs = 30000, discover = findCodexPipes } = {}) {
     this.ownerThreadId = requiredString(ownerThreadId, 'ownerThreadId (the authorized source chat)');
     if (turnId !== undefined) requiredString(turnId, 'turnId');
+    if (pipePath !== undefined && pipePath !== '') requiredString(pipePath, 'pipePath');
+    // Validates the timeout before any connection is attempted.
+    new NativePipeClient('unused', { timeoutMs }).close();
     this.turnId = turnId;
-    this.client = new NativePipeClient(pipePath, { timeoutMs });
+    this.timeoutMs = timeoutMs;
+    this.configuredPipe = pipePath || undefined;
+    this.discover = discover;
+    this.client = null;
+    this.resolving = null;
+    this.closed = false;
     this.tools = null;
   }
 
+  get pipePath() { return this.client?.pipePath; }
+
+  // Prefer the explicitly given pipe (Codex's own env value when launched by Codex); once it cannot be
+  // connected, use the one current Codex app pipe instead of failing the bridge.
+  resolvePipe() {
+    this.resolving ??= (async () => {
+      if (this.configuredPipe && !this.configuredGone) return this.configuredPipe;
+      const found = await this.discover({ timeoutMs: Math.min(this.timeoutMs, PROBE_TIMEOUT_MS) });
+      if (found.length === 1) return found[0];
+      if (found.length > 1) {
+        throw new CodexTransportError(`Several Codex apps are running (${found.join(', ')}); pass --pipe or codexPipePath to choose one`, { code: 'CODEX_AMBIGUOUS' });
+      }
+      throw new CodexTransportError('Codex app is not running, or its internal tools pipe was not found. Open Codex and try again.', { code: 'CODEX_UNAVAILABLE' });
+    })().then(pipePath => {
+      if (this.closed) throw new CodexTransportError('Codex adapter is closed');
+      if (this.client?.pipePath !== pipePath) {
+        this.client?.close();
+        this.client = new NativePipeClient(pipePath, { timeoutMs: this.timeoutMs });
+        this.tools = null;
+      }
+      return this.client;
+    }).finally(() => { this.resolving = null; });
+    return this.resolving;
+  }
+
+  async request(method, params) {
+    if (this.closed) throw new CodexTransportError('Codex adapter is closed');
+    const client = this.client ?? await this.resolvePipe();
+    try { return await client.request(method, params); }
+    catch (error) {
+      // Only a failed connect (nothing written) is retried, after Codex restarted on a new pipe.
+      if (!(error instanceof CodexTransportError) || error.code !== 'PIPE_ERROR' || error.delivery !== 'not_sent') throw error;
+      if (client.pipePath === this.configuredPipe) this.configuredGone = true;
+      if (this.client === client) { client.close(); this.client = null; this.tools = null; }
+      const next = await this.resolvePipe();
+      if (next.pipePath === client.pipePath) throw error;
+      return await next.request(method, params);
+    }
+  }
+
   async listTools() {
-    const result = await this.client.request('tools/list', { threadStartKind: 'all' });
-    if (!Array.isArray(result?.tools) || result.tools.some(tool =>
-      typeof tool?.name !== 'string' || !tool.name.trim() ||
-      typeof tool?.namespace !== 'string' || !tool.namespace.trim()
-    ) || new Set(result.tools.map(tool => tool.name)).size !== result.tools.length) {
+    const result = await this.request('tools/list', { threadStartKind: 'all' });
+    if (!validCatalog(result)) {
       throw new CodexTransportError('Native tool catalog is invalid', { code: 'INVALID_RESPONSE', delivery: 'unknown' });
     }
     this.tools = new Map(result.tools.map(tool => [tool.name, tool]));
@@ -159,7 +236,7 @@ export class CodexAdapter {
     if (!tool) throw new CodexTransportError(`Native tool unavailable: ${toolName}`, { code: 'TOOL_UNAVAILABLE' });
     // These prefixes are the actual MCP wrapper's documented fallback; no executor turn is invented.
     const requestKey = randomUUID();
-    const result = await this.client.request('tools/call', {
+    const result = await this.request('tools/call', {
       arguments: args,
       callerSource: 'codex',
       callId: `mcp-call-${requestKey}`,
@@ -215,5 +292,5 @@ export class CodexAdapter {
     return this.callTool('send_message_to_thread', args);
   }
 
-  close() { this.client.close(); }
+  close() { this.closed = true; this.client?.close(); }
 }

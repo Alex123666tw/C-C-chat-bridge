@@ -12,6 +12,9 @@ import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { encodeFrame } from '../src/codex.mjs';
 
+// Never discover or probe a real running Codex app from tests.
+process.env.CC_BRIDGE_CODEX_PIPE_PREFIX = 'cc-bridge-test-none-' + Date.now() + '-';
+
 const objectSchema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const str = { type: 'string', minLength: 1 };
 const positive = { type: 'integer', minimum: 1 };
@@ -30,8 +33,8 @@ const fullNative = { success: true, contentItems: [{ type: 'inputText', text: JS
 }) }], otherNativeField: { untouched: true } };
 const nativeResult = value => ({ success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] });
 const reply = (socket, request, value) => socket.write(encodeFrame({ jsonrpc: '2.0', id: request.id, result: value }));
-async function fakeNativePipe(t, handler) {
-  const pipePath = process.platform === 'win32' ? '\\\\.\\pipe\\chat-mcp-test-' + randomUUID() : join(tmpdir(), 'chat-mcp-' + randomUUID() + '.sock');
+async function fakeNativePipe(t, handler, name = 'chat-mcp-test-' + randomUUID()) {
+  const pipePath = process.platform === 'win32' ? '\\\\.\\pipe\\' + name : join(tmpdir(), 'chat-mcp-' + randomUUID() + '.sock');
   const sockets = new Set(), requests = [];
   const server = net.createServer(socket => {
     sockets.add(socket);
@@ -95,14 +98,30 @@ async function consumer(t, endpoint, { cli = false, provider = false, initVersio
   return { child, request, notification, initialize, messages, events, closed, stderr: () => stderr };
 }
 
-test('a connected stdio server reports an actionable error when its native Codex pipe is gone', async t => {
+test('with Codex closed the other chat tools stay usable, and Codex works once it opens without reconnecting', async t => {
   const pipePath = process.platform === 'win32' ? '\\\\.\\pipe\\missing-chat-' + randomUUID() : join(tmpdir(), 'missing-chat-' + randomUUID() + '.sock');
-  const client = await consumer(t, { pipePath });
+  const client = await consumer(t, { pipePath }, { provider: true });
   assert.ok((await client.initialize()).result);
-  const listed = await client.request('tools/list');
-  assert.equal(listed.error.code, -32603);
-  assert.match(listed.error.message, /Update the current Codex pipe/);
-  assert.match(listed.error.message, /reconnect c-c-chat-bridge/);
+  const listed = (await client.request('tools/list')).result.tools;
+  assert.ok(listed.some(tool => tool.name === 'claude_read_chat'));
+  for (const name of ['codex_list_threads', 'codex_read_thread', 'codex_send_message_to_thread', 'codex_request']) assert.ok(listed.some(tool => tool.name === name), name);
+  assert.match(listed.find(tool => tool.name === 'codex_list_threads').description, /Codex is unavailable/);
+  const claude = (await client.request('tools/call', { name: 'claude_read_chat', arguments: { chatId: 'c1' } })).result;
+  assert.equal(claude.structuredContent.full, 'Claude完整對話');
+  const offline = (await client.request('tools/call', { name: 'codex_send_message_to_thread', arguments: { threadId: 't', prompt: 'p' } })).result;
+  assert.equal(offline.isError, true);
+  assert.equal(offline.structuredContent.delivery, 'not_sent');
+  assert.match(offline.structuredContent.code, /^(CODEX_UNAVAILABLE|PIPE_ERROR)$/);
+  if (process.platform !== 'win32') return; // Running-app discovery uses Windows named pipes.
+  const changed = new Promise(resolve => client.events.on('message', value => { if (value.method === 'notifications/tools/list_changed') resolve(value); }));
+  const app = await fakeNativePipe(t, (request, socket) => reply(socket, request, fullNative), process.env.CC_BRIDGE_CODEX_PIPE_PREFIX + randomUUID());
+  const online = (await client.request('tools/call', { name: 'codex_list_threads', arguments: { limit: 1 } })).result;
+  assert.equal(online.isError, undefined);
+  assert.deepEqual(online.structuredContent, fullNative);
+  const relisted = (await client.request('tools/list')).result.tools;
+  assert.deepEqual(relisted.find(tool => tool.name === 'codex_list_threads').inputSchema, nativeTools[0].inputSchema);
+  assert.equal((await changed).jsonrpc, '2.0');
+  assert.equal(app.requests.filter(item => item.method === 'tools/call').length, 1);
   assert.equal(client.stderr(), '');
 });
 
@@ -112,7 +131,7 @@ test('stdio lifecycle, negotiation, native chat schemas, notifications and proto
   assert.equal((await client.request('tools/list')).error.code, -32000);
   const initialized = await client.initialize();
   assert.equal(initialized.result.protocolVersion, '2025-11-25');
-  assert.deepEqual(initialized.result.capabilities, { tools: { listChanged: false } });
+  assert.deepEqual(initialized.result.capabilities, { tools: { listChanged: true } });
   const listed = (await client.request('tools/list')).result.tools;
   assert.deepEqual(listed.map(tool => tool.name).sort(), [
     'codex_list_threads', 'codex_read_thread', 'codex_list_archived_threads', 'codex_wait_threads', 'codex_send_message_to_thread', 'codex_request',

@@ -5,7 +5,7 @@ import { CodexAdapter } from './codex.mjs';
 
 const HELP = `Local chat bridge (JSON output)
   node src/cli.mjs codex tools|threads|read|send --owner-thread ID [options]
-  --pipe PATH            Native Codex pipe (or CODEX_APP_TOOLS_PIPE_PATH)
+  --pipe PATH            Optional Codex pipe; default CODEX_APP_TOOLS_PIPE_PATH, else the running Codex app
   --target-thread ID     Required for read/send
   --message-file PATH    UTF-8 send content; omit to read stdin
   --host-id ID           Optional destination host; omitted uses native default
