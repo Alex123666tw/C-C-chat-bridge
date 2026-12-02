@@ -9,6 +9,9 @@ import net from 'node:net';
 import { promises as fs } from 'node:fs';
 import { encodeFrame } from '../src/codex.mjs';
 
+// Never discover or probe a real running Codex app from tests.
+process.env.CC_BRIDGE_CODEX_PIPE_PREFIX = 'cc-bridge-test-none-' + Date.now() + '-';
+
 async function cli(args) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../src/cli.mjs', import.meta.url)), ...args], { stdio: ['ignore','pipe','pipe'] });
   let stdout='', stderr='';
@@ -19,7 +22,7 @@ async function cli(args) {
 }
 
 test('subcommand help prints usage without reading config or sending messages', async () => {
-  for (const command of ['bridge','claude','codex']) {
+  for (const command of ['bridge','claude','codex','agy']) {
     const result = await cli([command, '--help']);
     assert.equal(result.exitCode, 0);
     assert.match(result.stdout, /Local chat bridge/);

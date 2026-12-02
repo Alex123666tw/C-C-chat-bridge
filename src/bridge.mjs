@@ -37,9 +37,12 @@ function overrides(o) {
   return config;
 }
 function validate(config, withClaude = false) {
-  for (const key of ['codexOwnerThreadId', 'codexTargetThreadId', 'codexPipePath']) {
-    if (typeof config[key] !== 'string' || !config[key].trim()) throw new Error('Explicit owner, target and native pipe are required');
+  for (const key of ['codexOwnerThreadId', 'codexTargetThreadId']) {
+    if (typeof config[key] !== 'string' || !config[key].trim()) throw new Error('Explicit owner and target are required');
   }
+  // The Codex pipe changes on every app launch; when omitted or stale the adapter finds the current one.
+  if (config.codexPipePath === '') delete config.codexPipePath;
+  if (config.codexPipePath !== undefined && (typeof config.codexPipePath !== 'string' || !config.codexPipePath.trim())) throw new Error('codexPipePath must be non-empty when given');
   if (withClaude && !config.claudeSessionId) throw new Error('serve requires a Claude session');
   if (config.codexTargetHostId !== undefined && (typeof config.codexTargetHostId !== 'string' || !config.codexTargetHostId.trim())) throw new Error('Target host must be non-empty');
   if (config.autoReply !== undefined && typeof config.autoReply !== 'boolean') throw new Error('autoReply must be boolean');

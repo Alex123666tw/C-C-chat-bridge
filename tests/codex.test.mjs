@@ -8,11 +8,14 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { CodexAdapter, NativePipeClient, encodeFrame, MAX_FRAME_BYTES } from '../src/codex.mjs';
 
+// Never discover or probe a real running Codex app from tests.
+process.env.CC_BRIDGE_CODEX_PIPE_PREFIX = 'cc-bridge-test-none-' + Date.now() + '-';
+
 const catalog = { tools: ['list_threads', 'read_thread', 'send_message_to_thread'].map(name => ({ name, namespace: 'codex_app', inputSchema: {} })) };
 const ok = { success: true, contentItems: [{ type: 'inputText', text: '{"received":true}' }] };
 
-async function fakePipe(t, handler) {
-  const pipePath = process.platform === 'win32' ? '\\\\.\\pipe\\chat-bridge-test-' + randomUUID() : join(tmpdir(), 'chat-bridge-' + randomUUID() + '.sock');
+async function fakePipe(t, handler, name = 'chat-bridge-test-' + randomUUID()) {
+  const pipePath = process.platform === 'win32' ? '\\\\.\\pipe\\' + name : join(tmpdir(), 'chat-bridge-' + randomUUID() + '.sock');
   const sockets = new Set();
   const requests = [];
   const server = net.createServer(socket => {
@@ -33,13 +36,61 @@ async function fakePipe(t, handler) {
     });
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(pipePath, resolve); });
-  t.after(async () => {
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
     for (const socket of sockets) socket.destroy();
     await new Promise(resolve => server.close(resolve));
-  });
-  return { pipePath, requests };
+  };
+  t.after(close);
+  return { pipePath, requests, close };
 }
 function reply(socket, request, result) { socket.write(encodeFrame({ jsonrpc: '2.0', id: request.id, result })); }
+// A pipe named the way the running Codex app names its internal tools pipe (test-only prefix).
+const codexAppPipe = (t, handler) => fakePipe(t, handler, process.env.CC_BRIDGE_CODEX_PIPE_PREFIX + randomUUID());
+const nativeOnly = { skip: process.platform !== 'win32' && 'Codex app pipe discovery is Windows named-pipe only' };
+
+test('without a configured pipe the running Codex app pipe is found and used; other pipes are never called', nativeOnly, async t => {
+  const unrelated = await fakePipe(t, (request, socket) => reply(socket, request, request.method === 'tools/list' ? catalog : ok));
+  const app = await codexAppPipe(t, (request, socket) => reply(socket, request, request.method === 'tools/list' ? catalog : ok));
+  const adapter = new CodexAdapter({ ownerThreadId: 'authorized-owner', timeoutMs: 1000 });
+  t.after(() => adapter.close());
+  assert.deepEqual(await adapter.listThreads({ limit: 1 }), ok);
+  assert.equal(adapter.pipePath, app.pipePath);
+  assert.deepEqual(app.requests.filter(item => item.method === 'tools/call').map(item => item.params.tool), ['list_threads']);
+  assert.equal(unrelated.requests.length, 0);
+});
+
+test('after Codex restarts on a new pipe, a stale configured pipe is replaced and the message is sent exactly once', nativeOnly, async t => {
+  const handler = (request, socket) => reply(socket, request, request.method === 'tools/list' ? catalog : ok);
+  const before = await codexAppPipe(t, handler);
+  const adapter = new CodexAdapter({ pipePath: before.pipePath, ownerThreadId: 'authorized-owner', timeoutMs: 1000 });
+  t.after(() => adapter.close());
+  assert.deepEqual(await adapter.listThreads(), ok);
+  await before.close(); // Codex quit (daily shutdown); the next launch uses a fresh pipe name.
+  const after = await codexAppPipe(t, handler);
+  assert.deepEqual(await adapter.sendMessage({ threadId: 'target', prompt: 'once' }), ok);
+  assert.equal(adapter.pipePath, after.pipePath);
+  const sends = [...before.requests, ...after.requests].filter(item => item.params?.tool === 'send_message_to_thread');
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0].params.arguments, { threadId: 'target', prompt: 'once' });
+});
+
+test('Codex closed reports unavailable without sending; several Codex apps are never guessed', nativeOnly, async t => {
+  const adapter = new CodexAdapter({ ownerThreadId: 'authorized-owner', timeoutMs: 1000 });
+  t.after(() => adapter.close());
+  await assert.rejects(adapter.sendMessage({ threadId: 'target', prompt: 'x' }), { code: 'CODEX_UNAVAILABLE', delivery: 'not_sent' });
+  const handler = (request, socket) => reply(socket, request, request.method === 'tools/list' ? catalog : ok);
+  const first = await codexAppPipe(t, handler);
+  const second = await codexAppPipe(t, handler);
+  await assert.rejects(adapter.sendMessage({ threadId: 'target', prompt: 'x' }), { code: 'CODEX_AMBIGUOUS', delivery: 'not_sent' });
+  assert.equal([...first.requests, ...second.requests].filter(item => item.method === 'tools/call').length, 0);
+  const chosen = new CodexAdapter({ pipePath: second.pipePath, ownerThreadId: 'authorized-owner', timeoutMs: 1000 });
+  t.after(() => chosen.close());
+  assert.deepEqual(await chosen.sendMessage({ threadId: 'target', prompt: 'x' }), ok);
+  assert.equal(first.requests.filter(item => item.method === 'tools/call').length, 0);
+});
 
 test('native tool call survives fragmented frames and keeps source separate from destination', async t => {
   const endpoint = await fakePipe(t, (request, socket) => {
